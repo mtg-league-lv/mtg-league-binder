@@ -6,6 +6,12 @@ from .base import launch_browser
 
 log = logging.getLogger(__name__)
 
+# Upper bounds, not fixed delays: each wait ends as soon as the reply arrives.
+FIRST_PAGE_TIMEOUT_MS = 20_000
+NEXT_PAGE_TIMEOUT_MS = 60_000
+# Pause before a click so the pager has rendered the page that just arrived.
+RENDER_PAUSE_MS = 500
+
 
 def extract_binder_id(url: str) -> str:
     match = re.search(r"/binders/([^/?#]+)", url)
@@ -50,57 +56,58 @@ def parse_cards(api_response: dict) -> list[dict]:
 
 
 def scrape(url: str) -> list[dict]:
-    """Load a Moxfield binder page and intercept the trade-binders API response."""
+    """Load a Moxfield binder page and intercept the trade-binders API response.
+
+    Raises if any page does not arrive, so that a partial card list never
+    replaces the stored one.
+    """
     binder_id = extract_binder_id(url)
     all_cards: list[dict] = []
+
+    def is_search_reply(response) -> bool:
+        return (
+            f"trade-binders/{binder_id}/search" in response.url
+            and response.status == 200
+        )
 
     with sync_playwright() as p:
         with launch_browser(p) as (browser, context):
             page = context.new_page()
-            total_pages = 1  # updated when first API response arrives
-
-            def handle_response(response):
-                nonlocal total_pages
-                if (
-                    "trade-binders" in response.url
-                    and binder_id in response.url
-                    and response.status == 200
-                ):
-                    try:
-                        data = response.json()
-                        total_pages = data.get("totalPages", 1)
-                        cards = parse_cards(data)
-                        if cards:
-                            all_cards.extend(cards)
-                            log.info(
-                                "Intercepted %s cards (page %s/%s) from %s",
-                                len(cards),
-                                data.get("pageNumber", "?"),
-                                total_pages,
-                                response.url[:80],
-                            )
-                        else:
-                            log.warning(
-                                "Intercepted response but parsed 0 cards. Keys: %s",
-                                list(data.keys()) if isinstance(data, dict) else type(data),
-                            )
-                    except Exception as exc:
-                        log.warning("Failed to parse intercepted response: %s", exc)
-
-            page.on("response", handle_response)
 
             log.info("Navigating to %s", url)
-            page.goto(url, wait_until="domcontentloaded", timeout=60000)
-            page.wait_for_timeout(8000)
+            with page.expect_response(
+                is_search_reply, timeout=FIRST_PAGE_TIMEOUT_MS
+            ) as reply:
+                page.goto(url, wait_until="domcontentloaded", timeout=60000)
 
-            for page_num in range(2, total_pages + 1):
+            page_num = 1
+            while True:
+                data = reply.value.json()
+                total_pages = data.get("totalPages", 1)
+                received = data.get("pageNumber", page_num)
+                if received != page_num:
+                    raise RuntimeError(f"Expected page {page_num}, got page {received}")
+
+                cards = parse_cards(data)
+                if not cards and total_pages > 1:
+                    raise RuntimeError(f"Page {page_num}/{total_pages} had no cards")
+                all_cards.extend(cards)
+                log.info("Parsed %s cards (page %s/%s)", len(cards), page_num, total_pages)
+
+                if page_num >= total_pages:
+                    break
+                page_num += 1
+
+                page.wait_for_timeout(RENDER_PAUSE_MS)
                 next_btn = page.locator(
                     "div.d-flex.flex-wrap.align-items-center.row-gap-3.mt-3 "
                     "button.btn.ms-2.btn-secondary"
                 ).last
                 log.info("Clicking to page %s/%s", page_num, total_pages)
-                next_btn.click()
-                page.wait_for_timeout(3000)
+                with page.expect_response(
+                    is_search_reply, timeout=NEXT_PAGE_TIMEOUT_MS
+                ) as reply:
+                    next_btn.click()
 
     if all_cards:
         log.info("Total cards scraped: %s", len(all_cards))
