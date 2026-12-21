@@ -47,7 +47,7 @@ In your GitHub repo → Settings → Secrets → Actions, add:
 - `SUPABASE_URL`
 - `SUPABASE_SERVICE_ROLE_KEY`
 
-The scraper runs daily at 3am UTC. Trigger manually: Actions → Daily Binder Scrape → Run workflow.
+The scraper is scheduled daily at 03:17 UTC (GitHub may start it hours late). Trigger manually: Actions → Daily Binder Scrape → Run workflow.
 
 ## Bot Commands
 
